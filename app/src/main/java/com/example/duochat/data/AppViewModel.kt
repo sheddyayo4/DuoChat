@@ -18,11 +18,17 @@ import java.io.IOException
 fun errMsg(e: Throwable): String = when (e) {
     is HttpException ->
         if (e.code() == 422) "Please check what you typed"
-        else runCatching { JSONObject(e.response()?.errorBody()?.string() ?: "").getString("detail") }
-            .getOrDefault("Server error (${e.code()})")
-    is IOException -> "Can't reach the server. Is it running, and is BASE_URL correct?"
-    else -> e.message ?: "Something went wrong"
+        else runCatching {
+            JSONObject(e.response()?.errorBody()?.string() ?: "")
+                .getString("detail")
+        }.getOrDefault("Server error (${e.code()})")
+
+    is IOException ->
+        "Network error (${e.javaClass.simpleName}): ${e.message ?: e.cause?.message ?: "No details"}"
+
+    else -> "${e.javaClass.simpleName}: ${e.message ?: "Something went wrong"}"
 }
+
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("duochat", Context.MODE_PRIVATE)
