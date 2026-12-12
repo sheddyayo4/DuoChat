@@ -14,7 +14,7 @@ android {
         targetSdk = 34          // 34 keeps adjustResize working for the keyboard
         versionCode = 1
         versionName = "1.0"
-        val raw = (System.getenv("BACKEND_URL") ?: "").trim().ifEmpty { "http://10.0.2.2:8000/" }
+        val raw = (System.getenv("BACKEND_URL") ?: "").trim().ifEmpty { "https://duochat-fyoz.onrender.com/" }
         val url = if (raw.endsWith("/")) raw else "$raw/"
         buildConfigField("String", "BASE_URL", "\"$url\"")
     }
