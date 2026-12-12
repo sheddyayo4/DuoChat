@@ -36,10 +36,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-
       - name: Build APK
         env:
-          BACKEND_URL: ${{ inputs.backend_url }}
+          BACKEND_URL: https://duochat-fyoz.onrender.com/
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK Artifact
