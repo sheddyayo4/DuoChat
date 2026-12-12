@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field
 
 import db
@@ -12,6 +13,7 @@ SECRET = os.environ.get("JWT_SECRET", "change-me-in-production")
 DEV_MODE = os.environ.get("DEV_MODE", "1") == "1"   # DEV_MODE=0 in production: OTP is never returned to the client
 
 app = FastAPI(title="DuoChat API")
+security = HTTPBearer(auto_error=False)
 db.init()
 
 
@@ -22,13 +24,20 @@ def make_token(uid: int) -> str:
 def uid_from_token(token: str) -> int:
     return int(jwt.decode(token, SECRET, algorithms=["HS256"])["sub"])
 
-def current_user(authorization: str = Header(default="")) -> dict:
+def current_user(authorization=Depends(security)) -> dict:
     try:
-        user = db.get_user(uid_from_token(authorization.removeprefix("Bearer ").strip()))
+        if not authorization:
+            raise ValueError("Missing token")
+
+        user = db.get_user(
+            uid_from_token(authorization.credentials)
+        )
     except Exception:
         user = None
+
     if not user:
         raise HTTPException(401, "Please log in again")
+
     return user
 
 def send_sms(phone: str, code: str):
