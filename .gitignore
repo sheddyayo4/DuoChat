@@ -1,0 +1,7 @@
+build/
+.gradle/
+*.db
+*.db-*
+__pycache__/
+venv/
+local.properties
