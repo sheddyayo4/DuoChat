@@ -1,62 +1,95 @@
-"""DuoChat data layer (SQLite, standard library only). Swap for MySQL/PostgreSQL later if you need to."""
+"""DuoChat data layer. PostgreSQL when DATABASE_URL is set (production), SQLite otherwise (local dev)."""
 import hashlib, hmac, os, random, re, sqlite3, time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+PG = bool(DATABASE_URL)
 DB_PATH = os.environ.get("DB_PATH", "duochat.db")
 FMT = "%Y-%m-%dT%H:%M:%SZ"
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  phone TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  about TEXT NOT NULL DEFAULT 'Hey there! I am using DuoChat',
-  created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS otps(
-  phone TEXT PRIMARY KEY, code_hash TEXT NOT NULL,
-  expires REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, ts REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS messages(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  sender_id INTEGER NOT NULL REFERENCES users(id),
-  receiver_id INTEGER NOT NULL REFERENCES users(id),
-  text TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  status INTEGER NOT NULL DEFAULT 0);            -- 0 sent, 1 delivered, 2 read
-CREATE INDEX IF NOT EXISTS idx_msg_pair ON messages(sender_id, receiver_id, id);
-CREATE INDEX IF NOT EXISTS idx_msg_recv ON messages(receiver_id, status);
-CREATE TABLE IF NOT EXISTS statuses(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL REFERENCES users(id),
-  text TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS status_views(
-  status_id INTEGER NOT NULL REFERENCES statuses(id),
-  viewer_id INTEGER NOT NULL REFERENCES users(id),
-  PRIMARY KEY(status_id, viewer_id));
-CREATE TABLE IF NOT EXISTS calls(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  caller_id INTEGER NOT NULL REFERENCES users(id),
-  callee_id INTEGER NOT NULL REFERENCES users(id),
-  kind TEXT NOT NULL, created_at TEXT NOT NULL);
-"""
+if PG:
+    import psycopg
+    from psycopg.rows import dict_row
+
+_PK = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
+_REAL = "DOUBLE PRECISION" if PG else "REAL"
+
+_SCHEMA = [
+    f"""CREATE TABLE IF NOT EXISTS users(
+      id {_PK}, phone TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+      about TEXT NOT NULL DEFAULT 'Hey there! I am using DuoChat', created_at TEXT NOT NULL)""",
+    f"""CREATE TABLE IF NOT EXISTS otps(
+      phone TEXT PRIMARY KEY, code_hash TEXT NOT NULL,
+      expires {_REAL} NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, ts {_REAL} NOT NULL)""",
+    f"""CREATE TABLE IF NOT EXISTS messages(
+      id {_PK},
+      sender_id INTEGER NOT NULL REFERENCES users(id),
+      receiver_id INTEGER NOT NULL REFERENCES users(id),
+      text TEXT NOT NULL, created_at TEXT NOT NULL,
+      status INTEGER NOT NULL DEFAULT 0)""",   # 0 sent, 1 delivered, 2 read
+    "CREATE INDEX IF NOT EXISTS idx_msg_pair ON messages(sender_id, receiver_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_msg_recv ON messages(receiver_id, status)",
+    f"""CREATE TABLE IF NOT EXISTS statuses(
+      id {_PK}, user_id INTEGER NOT NULL REFERENCES users(id),
+      text TEXT NOT NULL, created_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS status_views(
+      status_id INTEGER NOT NULL REFERENCES statuses(id),
+      viewer_id INTEGER NOT NULL REFERENCES users(id),
+      PRIMARY KEY(status_id, viewer_id))""",
+    f"""CREATE TABLE IF NOT EXISTS calls(
+      id {_PK},
+      caller_id INTEGER NOT NULL REFERENCES users(id),
+      callee_id INTEGER NOT NULL REFERENCES users(id),
+      kind TEXT NOT NULL, created_at TEXT NOT NULL)""",
+]
+
 
 def now_iso(): return datetime.now(timezone.utc).strftime(FMT)
 
+
+class _Conn:
+    """Tiny wrapper so the same SQL ('?' placeholders) runs on SQLite and PostgreSQL."""
+    def __init__(self, raw): self.raw = raw
+
+    def execute(self, sql, params=()):
+        if PG:
+            cur = self.raw.cursor()
+            cur.execute(sql.replace("?", "%s"), params)
+            return cur
+        return self.raw.execute(sql, params)
+
+    def insert(self, sql, params=()):
+        """INSERT and return the new row id."""
+        if PG:
+            cur = self.raw.cursor()
+            cur.execute(sql.replace("?", "%s") + " RETURNING id", params)
+            return cur.fetchone()["id"]
+        return self.raw.execute(sql, params).lastrowid
+
+
 @contextmanager
 def conn():
-    c = sqlite3.connect(DB_PATH, timeout=10)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
+    if PG:
+        raw = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    else:
+        raw = sqlite3.connect(DB_PATH, timeout=10)
+        raw.row_factory = sqlite3.Row
+        raw.execute("PRAGMA foreign_keys=ON")
     try:
-        yield c
-        c.commit()
+        yield _Conn(raw)
+        raw.commit()
+    except Exception:
+        raw.rollback()
+        raise
     finally:
-        c.close()
+        raw.close()
+
 
 def init():
     with conn() as c:
-        c.execute("PRAGMA journal_mode=WAL")
-        c.executescript(SCHEMA)
+        if not PG: c.raw.execute("PRAGMA journal_mode=WAL")
+        for stmt in _SCHEMA: c.execute(stmt)
 
 # ---------- phone + OTP ----------
 def normalize_phone(raw):
@@ -75,7 +108,8 @@ def create_otp(phone):
         if row and time.time() - row["ts"] < 30:
             raise PermissionError("Wait 30 seconds before requesting another code")
         code = f"{random.SystemRandom().randrange(10**6):06d}"
-        c.execute("INSERT OR REPLACE INTO otps(phone,code_hash,expires,attempts,ts) VALUES(?,?,?,0,?)",
+        c.execute("INSERT INTO otps(phone,code_hash,expires,attempts,ts) VALUES(?,?,?,0,?) "
+                  "ON CONFLICT(phone) DO UPDATE SET code_hash=EXCLUDED.code_hash, expires=EXCLUDED.expires, attempts=0, ts=EXCLUDED.ts",
                   (phone, _h(phone, code), time.time() + 300, time.time()))
     return code
 
@@ -102,8 +136,8 @@ def get_or_create_user(phone):
     with conn() as c:
         r = c.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
         if not r:
-            cur = c.execute("INSERT INTO users(phone,name,created_at) VALUES(?,?,?)", (phone, phone, now_iso()))
-            r = c.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+            new_id = c.insert("INSERT INTO users(phone,name,created_at) VALUES(?,?,?)", (phone, phone, now_iso()))
+            r = c.execute("SELECT * FROM users WHERE id=?", (new_id,)).fetchone()
         return _user(r)
 
 def update_user(uid, name, about):
@@ -114,7 +148,7 @@ def update_user(uid, name, about):
 def list_users(exclude_id, q=None):
     like = f"%{(q or '').strip()}%"
     with conn() as c:
-        rows = c.execute("SELECT * FROM users WHERE id!=? AND (name LIKE ? OR phone LIKE ?) ORDER BY name COLLATE NOCASE LIMIT 100",
+        rows = c.execute("SELECT * FROM users WHERE id!=? AND (LOWER(name) LIKE LOWER(?) OR phone LIKE ?) ORDER BY LOWER(name) LIMIT 100",
                          (exclude_id, like, like)).fetchall()
     return [_user(r) for r in rows]
 
@@ -124,9 +158,9 @@ def _msg(r):
 
 def add_message(sender, receiver, text):
     with conn() as c:
-        cur = c.execute("INSERT INTO messages(sender_id,receiver_id,text,created_at) VALUES(?,?,?,?)",
-                        (sender, receiver, text, now_iso()))
-        return _msg(c.execute("SELECT * FROM messages WHERE id=?", (cur.lastrowid,)).fetchone())
+        new_id = c.insert("INSERT INTO messages(sender_id,receiver_id,text,created_at) VALUES(?,?,?,?)",
+                          (sender, receiver, text, now_iso()))
+        return _msg(c.execute("SELECT * FROM messages WHERE id=?", (new_id,)).fetchone())
 
 def set_status(msg_id, status):
     with conn() as c:
@@ -136,7 +170,7 @@ def messages_between(a, b, limit=300):
     with conn() as c:
         rows = c.execute("""SELECT * FROM (SELECT * FROM messages
             WHERE (sender_id=? AND receiver_id=?) OR (sender_id=? AND receiver_id=?)
-            ORDER BY id DESC LIMIT ?) ORDER BY id""", (a, b, b, a, limit)).fetchall()
+            ORDER BY id DESC LIMIT ?) AS recent ORDER BY id""", (a, b, b, a, limit)).fetchall()
     return [_msg(r) for r in rows]
 
 def mark_delivered(me, other):
@@ -175,8 +209,8 @@ def _status(c, r, viewer):
 
 def add_status(uid, text):
     with conn() as c:
-        cur = c.execute("INSERT INTO statuses(user_id,text,created_at) VALUES(?,?,?)", (uid, text, now_iso()))
-        return _status(c, c.execute("SELECT * FROM statuses WHERE id=?", (cur.lastrowid,)).fetchone(), uid)
+        new_id = c.insert("INSERT INTO statuses(user_id,text,created_at) VALUES(?,?,?)", (uid, text, now_iso()))
+        return _status(c, c.execute("SELECT * FROM statuses WHERE id=?", (new_id,)).fetchone(), uid)
 
 def list_statuses(viewer):
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime(FMT)
@@ -186,7 +220,7 @@ def list_statuses(viewer):
 
 def view_status(viewer, status_id):
     with conn() as c:
-        c.execute("INSERT OR IGNORE INTO status_views(status_id,viewer_id) VALUES(?,?)", (status_id, viewer))
+        c.execute("INSERT INTO status_views(status_id,viewer_id) VALUES(?,?) ON CONFLICT DO NOTHING", (status_id, viewer))
 
 # ---------- call log (no audio/video yet) ----------
 def _call(c, r, me):
@@ -197,9 +231,9 @@ def _call(c, r, me):
 
 def add_call(caller, callee, kind):
     with conn() as c:
-        cur = c.execute("INSERT INTO calls(caller_id,callee_id,kind,created_at) VALUES(?,?,?,?)",
-                        (caller, callee, kind, now_iso()))
-        return _call(c, c.execute("SELECT * FROM calls WHERE id=?", (cur.lastrowid,)).fetchone(), caller)
+        new_id = c.insert("INSERT INTO calls(caller_id,callee_id,kind,created_at) VALUES(?,?,?,?)",
+                          (caller, callee, kind, now_iso()))
+        return _call(c, c.execute("SELECT * FROM calls WHERE id=?", (new_id,)).fetchone(), caller)
 
 def list_calls(me):
     with conn() as c:
